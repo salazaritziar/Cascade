@@ -1,0 +1,7 @@
+pandas
+openpyxl
+rapidfuzz
+geopandas
+matplotlib
+requests
+pydantic
