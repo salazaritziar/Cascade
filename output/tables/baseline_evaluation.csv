@@ -1,0 +1,2 @@
+rule,appeals,matched,reference_appeals,correct,wrong,unmatched,precision,recall
+"ROUGE baseline (90 days, as implemented)",304,235,199,135,31,33,0.813,0.678

@@ -1,0 +1,7 @@
+ref_filter_status,n,outcome
+end date > 90 days,14,unmatched
+no end date in ROUGE rows,12,unmatched
+start date > 90 days,7,unmatched
+ref event was a candidate,28,wrong
+start date > 90 days,2,wrong
+end date > 90 days,1,wrong
