@@ -6,3 +6,5 @@ matplotlib
 requests
 pydantic
 pyarrow
+groq
+python-dotenv

@@ -1,0 +1,9 @@
+field,match,mismatch,missed,llm_only,both_null
+deaths,7,1,1,0,0
+injured,1,0,0,0,8
+missing,5,0,1,0,3
+affected,2,0,3,1,3
+displaced,0,1,1,0,7
+homeless,0,0,0,0,9
+houses_damaged,3,0,1,0,5
+houses_destroyed,4,0,1,0,4

@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Data: Non-redistributable
+data/raw/
+data/processed/
+*.xlsx
+*.parquet
+
+# API keys 
+.env

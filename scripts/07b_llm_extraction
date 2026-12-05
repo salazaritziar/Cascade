@@ -1,0 +1,363 @@
+"""
+07b_llm_extraction.py
+LLM extraction of flood impacts from Spanish-language Wikipedia articles, validation against manual annotation, and comparison with ROUGE and EM-DAT.
+
+Steps
+  1. For each manually selected article (07a -> data/manual/wiki_selection.xlsx, rows
+     marked "x" plus sheet 'manual_additions'):
+     download the plain text (Wikipedia API, cached) and check whether an English
+     article exists (language links) - a proxy for visibility to English-only sources
+     such as Wikimpacts.
+  2. Extract impacts with an LLM (Groq API; same model family as ROUGE), using a fixed
+     schema validated with pydantic; temperature 0; raw responses are cached.
+  3. Validation: if data/manual/manual_annotation.xlsx has been filled in, compare the
+     LLM output with the manual annotation, field by field.
+  4. Comparison: Wikipedia (LLM) vs ROUGE vs EM-DAT figures for the same event, using
+     the EM-DAT event linked by the final variant (05c).
+
+Setup: a .env file in the project root with GROQ_API_KEY=... (never committed).
+
+Inputs:   data/manual/wiki_selection.xlsx, outputs of 02, 05, 05c
+Outputs:  data/raw/wikipedia/*.json, data/processed/llm_raw/*.json   (caches)
+          data/processed/wiki_articles_selected.csv   (record of the manual selection)
+          data/processed/llm_extractions.csv
+          data/manual/manual_annotation.xlsx    (template, created once, never overwritten)
+          output/tables/llm_validation.csv, output/tables/llm_source_comparison.csv
+"""
+
+import importlib.util
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+import requests
+from dotenv import load_dotenv
+from pydantic import BaseModel, ValidationError
+
+ROOT = Path(__file__).resolve().parents[1]
+RAW = ROOT / "data" / "raw"
+PROCESSED = ROOT / "data" / "processed"
+MANUAL = ROOT / "data" / "manual"
+TABLES = ROOT / "output" / "tables"
+WIKI_CACHE = RAW / "wikipedia"
+LLM_CACHE = PROCESSED / "llm_raw"
+for d in (WIKI_CACHE, LLM_CACHE):
+    d.mkdir(parents=True, exist_ok=True)
+
+WORKBOOK = MANUAL / "wiki_selection.xlsx"
+ANNOTATION = MANUAL / "manual_annotation.xlsx"
+
+load_dotenv(ROOT / ".env")
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+# ROUGE used meta-llama/llama-4-scout-17b-16e-instruct, no longer served by Groq (Dec 2026)
+MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+MAX_CHARS = 15000              # article text sent to the LLM (keeps requests within limits)
+PAUSE_S = 3                    # pause between LLM calls (free-tier rate limits)
+N_ANNOTATE = 10                # articles in the manual annotation sample
+TOLERANCE = 0.10               # numeric agreement: within 10% of the manual value
+WIKI_API = "https://{lang}.wikipedia.org/w/api.php"
+CONTACT = os.getenv("WIKI_CONTACT", "your.email@example.com")   # set WIKI_CONTACT in .env
+HEADERS = {"User-Agent": f"flood-impact-linkage/0.1 (research pilot; {CONTACT})"}
+
+FIELDS = ["deaths", "injured", "missing", "affected", "displaced", "homeless",
+          "houses_damaged", "houses_destroyed"]
+
+
+# ---------------------------------------------------------------------------
+# Extraction schema
+# ---------------------------------------------------------------------------
+class FloodImpacts(BaseModel):
+    deaths: Optional[int] = None
+    injured: Optional[int] = None
+    missing: Optional[int] = None
+    affected: Optional[int] = None
+    displaced: Optional[int] = None
+    homeless: Optional[int] = None
+    houses_damaged: Optional[int] = None
+    houses_destroyed: Optional[int] = None
+    start_date: Optional[str] = None
+    regions: list[str] = []
+    evidence: dict[str, str] = {}
+
+
+SYSTEM_PROMPT = """You extract socio-economic impacts of a flood event from a Wikipedia article.
+The article is written in Spanish. Answer ONLY with a JSON object with these keys:
+deaths, injured, missing, affected, displaced, homeless, houses_damaged, houses_destroyed
+(integers or null), start_date ("YYYY-MM-DD", "YYYY-MM" or null), regions (list of first-level
+administrative regions affected, e.g. states, provinces or departments, in the article's spelling),
+and evidence (object mapping each non-null numeric field to a short verbatim quote, max 20 words,
+from the article that supports the value).
+Rules:
+- Report figures for the flood event described, in the country indicated by the user only.
+- Use the total for the whole event; if only partial figures are given, report the largest total
+  explicitly stated, never sum figures yourself.
+- "affected" = people affected (personas afectadas). Families or households are
+  NOT people: if only families are given, return null.
+- "displaced" includes evacuated or displaced people (desplazados, evacuados, desalojados).
+  "homeless" = people left without a home (damnificados sin hogar, sin vivienda).
+- If a figure is not stated, return null. Do not estimate or infer."""
+
+
+# ---------------------------------------------------------------------------
+# Wikipedia
+# ---------------------------------------------------------------------------
+def fetch_article(lang, title):
+    """Plain text and English language link of an article (cached)."""
+    safe = re.sub(r"[^\w\-]+", "_", f"{lang}_{title}")[:150]
+    path = WIKI_CACHE / f"{safe}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    params = {"action": "query", "prop": "extracts|langlinks|info", "explaintext": 1,
+              "titles": title, "redirects": 1, "lllang": "en", "inprop": "url", "format": "json"}
+    wait = 10
+    for attempt in range(6):
+        resp = requests.get(WIKI_API.format(lang=lang), params=params, headers=HEADERS, timeout=30)
+        if resp.status_code in (429, 503):
+            wait = float(resp.headers.get("retry-after", wait))
+            print(f"    Wikipedia HTTP {resp.status_code}: waiting {wait:.0f}s", flush=True)
+            time.sleep(wait)
+            wait = min(wait * 2, 120)
+            continue
+        resp.raise_for_status()
+        break
+    else:
+        raise requests.HTTPError("Wikipedia still rate-limited after 6 attempts")
+    page = next(iter(resp.json()["query"]["pages"].values()))
+    if "missing" in page:
+        raise ValueError(f"Article not found: {lang}:{title}")
+    out = {"lang": lang, "title": page["title"], "url": page.get("fullurl", ""),
+           "text": page.get("extract", ""),
+           "en_title": (page.get("langlinks") or [{}])[0].get("*")}
+    path.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    time.sleep(1.5)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# LLM
+# ---------------------------------------------------------------------------
+def call_llm(text, country, cache_path):
+    if cache_path.exists():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+    key = os.getenv("GROQ_API_KEY")
+    if not key:
+        raise RuntimeError("GROQ_API_KEY not found: create a .env file in the project root")
+    body = {"model": MODEL, "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                         {"role": "user", "content": f"Country: {country}\n\nArticle:\n{text[:MAX_CHARS]}"}]}
+    for attempt in range(5):
+        resp = requests.post(GROQ_URL, headers={"Authorization": f"Bearer {key}"},
+                             json=body, timeout=120)
+        if resp.status_code == 429:                       # rate limit: wait and retry
+            wait = float(resp.headers.get("retry-after", 20))
+            print(f"    rate limit, waiting {wait:.0f}s")
+            time.sleep(wait)
+            continue
+        if resp.status_code == 400 and "response_format" in body:
+            # Groq rejects the whole answer when JSON mode output does not validate:
+            # retry without JSON mode; parse() extracts the JSON object from the text
+            print(f"    HTTP 400 ({resp.text[:120]}...): retrying without JSON mode")
+            body = {k: v for k, v in body.items() if k != "response_format"}
+            continue
+        if resp.status_code != 200:
+            raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:300]}")
+        break
+    else:
+        raise RuntimeError("Too many retries")
+    content = resp.json()["choices"][0]["message"]["content"]
+    out = {"model": MODEL, "content": content}
+    cache_path.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    time.sleep(PAUSE_S)
+    return out
+
+
+def parse(content):
+    try:
+        return FloodImpacts.model_validate_json(content), "ok"
+    except ValidationError:
+        m = re.search(r"\{.*\}", content, re.S)          # tolerate text around the JSON
+        if m:
+            try:
+                return FloodImpacts.model_validate_json(m.group(0)), "ok_extracted"
+            except ValidationError:
+                pass
+    return FloodImpacts(), "invalid_json"
+
+
+# ---------------------------------------------------------------------------
+# Final-variant EM-DAT link for each appeal (as in 06)
+# ---------------------------------------------------------------------------
+def final_links(appeals):
+    def load(name, alias):
+        spec = importlib.util.spec_from_file_location(alias, ROOT / "scripts" / name)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    v = load("05_variants.py", "v")
+    c = load("05c_spatial_gadm.py", "c")
+    m = v.candidate_table(appeals)
+    hits = c.rouge_footprints(set(appeals))
+    rouge_g = c.footprints(hits, c.MAIN_TH)
+    emdat_g = pd.read_csv(PROCESSED / "emdat_event_gadm1.csv", index_col=0)["gadm1"]
+    m["jaccard"] = [c.jaccard_codes(rouge_g.get(a), emdat_g.get(d))
+                    for a, d in zip(m["appealCode"], m["DisNo."])]
+    return c.run(m, 90, "tolerant", "date_veto")
+
+
+def read_selection():
+    """Articles marked 'x' in the selection workbook, plus manual additions."""
+    cand = pd.read_excel(WORKBOOK, sheet_name="candidates", dtype=str)
+    chosen = cand[cand["choose"].fillna("").str.strip().str.lower() == "x"]
+    dup = chosen["appealCode"].value_counts()
+    for code in dup[dup > 1].index:
+        print(f"  warning: {code} has {dup[code]} articles marked; using the first one")
+    chosen = chosen.drop_duplicates("appealCode")[["appealCode", "title", "match_note"]]
+    add = pd.read_excel(WORKBOOK, sheet_name="manual_additions", dtype=str).dropna(subset=["title"])
+    sel = pd.concat([chosen[~chosen["appealCode"].isin(add["appealCode"])],
+                     add[["appealCode", "title", "match_note"]]], ignore_index=True)
+    ev = pd.read_csv(PROCESSED / "events_rouge.csv").set_index("event_id")
+    sel["iso3"] = sel["appealCode"].map(ev["iso3"])
+    sel["lang"] = "es"
+    sel["title"] = sel["title"].str.strip()
+    sel.to_csv(PROCESSED / "wiki_articles_selected.csv", index=False, encoding="utf-8-sig")
+    print(f"Appeals with a selected article: {len(sel)} of {cand['appealCode'].nunique()} "
+          f"({len(add)} manual additions)")
+    return sel
+
+
+def agree(llm, manual):
+    if pd.isna(manual) and pd.isna(llm):
+        return "both_null"
+    if pd.isna(manual):
+        return "llm_only"            # LLM reports a figure the annotator did not find
+    if pd.isna(llm):
+        return "missed"
+    return "match" if abs(llm - manual) <= TOLERANCE * max(manual, 1) else "mismatch"
+
+
+if __name__ == "__main__":
+    sel = read_selection()
+    print(f"Selected articles: {len(sel)} (model: {MODEL})")
+    countries = {"ARG": "Argentina", "BOL": "Bolivia", "BRA": "Brazil", "CHL": "Chile",
+                 "COL": "Colombia", "CRI": "Costa Rica", "CUB": "Cuba", "DOM": "Dominican Republic",
+                 "ECU": "Ecuador", "GTM": "Guatemala", "HND": "Honduras", "MEX": "Mexico",
+                 "NIC": "Nicaragua", "PAN": "Panama", "PER": "Peru", "PRY": "Paraguay",
+                 "SLV": "El Salvador", "URY": "Uruguay", "VEN": "Venezuela"}
+
+    # 1-2. Fetch and extract
+    rows = []
+    for k, (_, s) in enumerate(sel.iterrows(), start=1):
+        iso = next((i for i in str(s["iso3"]).split("|") if i in countries), None)
+        print(f"  [{k}/{len(sel)}] {s['appealCode']} {s['lang']}: {s['title']}", flush=True)
+        try:
+            art = fetch_article(s["lang"], s["title"].strip())
+        except (requests.RequestException, ValueError) as err:
+            print(f"    article error: {err}")
+            rows.append({"appealCode": s["appealCode"], "status": "article_error"})
+            continue
+        try:
+            raw = call_llm(art["text"], countries.get(iso, iso), LLM_CACHE / f"{s['appealCode']}.json")
+        except (RuntimeError, requests.RequestException) as err:
+            print(f"    LLM error: {err}")
+            rows.append({"appealCode": s["appealCode"], "status": "llm_error"})
+            continue
+        ext, status = parse(raw["content"])
+        rows.append({"appealCode": s["appealCode"], "lang": s["lang"], "title": art["title"],
+                     "url": art["url"], "n_chars": len(art["text"]),
+                     "truncated": len(art["text"]) > MAX_CHARS,
+                     "en_article": art["en_title"] or "", "status": status,
+                     **{f: getattr(ext, f) for f in FIELDS},
+                     "start_date_llm": ext.start_date, "regions_llm": "|".join(ext.regions),
+                     "evidence": json.dumps(ext.evidence, ensure_ascii=False)})
+    ex = pd.DataFrame(rows)
+    ex.to_csv(PROCESSED / "llm_extractions.csv", index=False, encoding="utf-8-sig")
+    ok = ex[ex["status"].str.startswith("ok")]
+    print(f"\nExtractions: {len(ok)} valid of {len(ex)} | invalid JSON: "
+          f"{(ex['status'] == 'invalid_json').sum()} | article errors: {(ex['status'] == 'article_error').sum()}"
+          f" | LLM errors: {(ex['status'] == 'llm_error').sum()}")
+    print("Share of articles reporting each field:",
+          {f: f"{ok[f].notna().mean():.0%}" for f in FIELDS})
+    print(f"Articles with an English version: {(ok['en_article'] != '').sum()} of {len(ok)} "
+          f"-> without one: {(ok['en_article'] == '').sum()} (invisible to English-only Wikipedia sources)")
+
+    # Annotation template (random sample, fixed seed)
+    if not ANNOTATION.exists():
+        sample = ok.sample(min(N_ANNOTATE, len(ok)), random_state=42)
+        tmpl = sample[["appealCode", "lang", "title", "url"]].copy()
+        for f in FIELDS:
+            tmpl[f] = None
+        tmpl["notes"] = None
+        with pd.ExcelWriter(ANNOTATION, engine="openpyxl") as xw:
+            tmpl.to_excel(xw, index=False, sheet_name="annotation")
+            ws = xw.sheets["annotation"]
+            for col, w in zip("ABCDEFGHIJKLM", [12, 6, 40, 12] + [11] * 8 + [30]):
+                ws.column_dimensions[col].width = w
+            for r in range(2, len(tmpl) + 2):
+                ws.cell(r, 4).hyperlink = ws.cell(r, 4).value
+            ws.freeze_panes = "E2"
+        print(f"\nAnnotation template created ({len(tmpl)} articles): {ANNOTATION}")
+        print("Fill it in WITHOUT looking at the LLM output, then run this script again.")
+
+    # 3. Validation
+    ann = pd.read_excel(ANNOTATION, sheet_name="annotation", dtype=str)
+    for f in FIELDS:     # tolerate "1.500", "1,500" or "1 500" typed as text
+        ann[f] = pd.to_numeric(ann[f].str.replace(r"\.0$", "", regex=True)
+                               .str.replace(r"[.,\s]", "", regex=True), errors="coerce")
+    filled = ann[ann[FIELDS].notna().any(axis=1) | ann["notes"].notna()]
+    if len(filled):
+        val = filled[["appealCode"] + FIELDS].merge(ok[["appealCode"] + FIELDS], on="appealCode",
+                                                    suffixes=("_manual", "_llm"))
+        res = []
+        for f in FIELDS:
+            outc = [agree(l, m) for l, m in zip(val[f"{f}_llm"], val[f"{f}_manual"])]
+            s = pd.Series(outc).value_counts()
+            res.append({"field": f, **{k: int(s.get(k, 0)) for k in
+                        ["match", "mismatch", "missed", "llm_only", "both_null"]}})
+        vt = pd.DataFrame(res)
+        n_cells = vt[["match", "mismatch", "missed", "llm_only", "both_null"]].sum().sum()
+        correct = vt["match"].sum() + vt["both_null"].sum()
+        vt.to_csv(TABLES / "llm_validation.csv", index=False)
+        print(f"\n=== Validation against manual annotation ({len(val)} articles) ===")
+        print(vt.to_string(index=False))
+        print(f"Overall agreement (match or both null, within {TOLERANCE:.0%}): "
+              f"{correct}/{n_cells} = {correct / n_cells:.0%}")
+    else:
+        print("\nManual annotation not filled in yet: validation skipped.")
+
+    # 4. Comparison with ROUGE and EM-DAT
+    print("\nLinking to EM-DAT with the final variant...")
+    link = final_links(ok["appealCode"].unique())
+    r = pd.read_csv(PROCESSED / "events_rouge.csv").set_index("event_id")
+    e = pd.read_csv(PROCESSED / "events_emdat.csv").set_index("event_id")
+    comp = ok[["appealCode", "deaths", "affected"]].rename(
+        columns={"deaths": "deaths_wiki", "affected": "affected_wiki"})
+    comp["DisNo."] = comp["appealCode"].map(link)
+    comp["deaths_rouge"] = comp["appealCode"].map(r["deaths"])
+    comp["affected_rouge"] = comp["appealCode"].map(r["affected"])
+    comp["deaths_emdat"] = comp["DisNo."].map(e["deaths"])
+    comp["affected_emdat"] = comp["DisNo."].map(e["affected"])
+    comp.to_csv(TABLES / "llm_source_comparison.csv", index=False)
+
+    print(f"\n=== Wikipedia (LLM) vs ROUGE vs EM-DAT ({comp['DisNo.'].notna().sum()} articles "
+          f"with an EM-DAT link) ===")
+    for f in ["deaths", "affected"]:
+        cols = [f"{f}_wiki", f"{f}_rouge", f"{f}_emdat"]
+        d = comp.dropna(subset=cols)
+        d = d[(d[cols] > 0).all(axis=1)]
+        if d.empty:
+            print(f"{f}: no event with the figure in all three sources")
+            continue
+        cv = d[cols].std(axis=1, ddof=0) / d[cols].mean(axis=1)
+        closer_rouge = (np.log(d[f"{f}_wiki"] / d[f"{f}_rouge"]).abs()
+                        < np.log(d[f"{f}_wiki"] / d[f"{f}_emdat"]).abs()).mean()
+        print(f"{f}: {len(d)} events in all three | median CV across sources {cv.median():.2f} "
+              f"| Wikipedia closer to ROUGE than to EM-DAT in {closer_rouge:.0%}")
+        for s in ["wiki", "rouge", "emdat"]:
+            print(f"   available in {s}: {comp[f'{f}_{s}'].notna().sum()} of {len(comp)}")
+    print(f"\nSaved {PROCESSED / 'llm_extractions.csv'} and {TABLES / 'llm_source_comparison.csv'}")
