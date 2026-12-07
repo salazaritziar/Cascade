@@ -1,10 +1,15 @@
 pandas
+numpy
+shapely
+pyogrio
+workbooks
 openpyxl
 rapidfuzz
 geopandas
 matplotlib
 requests
 pydantic
+pypdf
 pyarrow
 groq
 python-dotenv
